@@ -364,7 +364,7 @@
     stopStream(state.audioStream);
     const deviceId = elements.micSelect.value;
     state.audioStream = await navigator.mediaDevices.getUserMedia({
-      audio: deviceId ? { deviceId: { exact: deviceId }, echoCancellation: true, noiseSuppression: true, autoGainControl: true } : { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      audio: deviceId ? { deviceId: { exact: deviceId }, echoCancellation: true, noiseSuppression: false, autoGainControl: true } : { echoCancellation: true, noiseSuppression: false, autoGainControl: true },
       video: false,
     });
     state.microphoneOn = true;
