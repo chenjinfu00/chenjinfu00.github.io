@@ -17,6 +17,7 @@
     microphoneOn: false,
     cameraOn: false,
     testing: false,
+    selfMonitor: null,
     testTimer: null,
     testPeak: 0,
     peer: null,
@@ -79,6 +80,7 @@
     previewCamera: $('#preview-camera'),
     roomMic: $('#room-mic'),
     roomCamera: $('#room-camera'),
+    roomToolbar: $('.room-toolbar'),
     micLabel: $('#mic-toggle-label'),
     cameraLabel: $('#camera-toggle-label'),
     deviceSelects: $('#device-selects'),
@@ -361,6 +363,7 @@
 
   async function enableMicrophone() {
     if (!hasMediaSupport) throw new Error('UnsupportedMedia');
+    stopSelfMonitor();
     stopStream(state.audioStream);
     const deviceId = elements.micSelect.value;
     state.audioStream = await navigator.mediaDevices.getUserMedia({
@@ -378,6 +381,7 @@
     stopStream(state.audioStream);
     state.audioStream = null;
     state.microphoneOn = false;
+    stopSelfMonitor();
     finishMicTest(false);
     teardownAnalyser();
     syncMediaUI();
@@ -909,8 +913,8 @@
     tile.querySelector('.room-avatar').textContent = initials(participant.name);
     tile.querySelector('.self-name').textContent = `${participant.name}${peerId === state.peer?.id ? '（你）' : ''}`;
     tile.querySelector('.media-badge').textContent = participant.microphoneOn ? '麦克风开启' : '麦克风关闭';
-    const stream = state.remoteStreams.get(peerId);
-    tile.classList.toggle('has-video', participant.cameraOn && Boolean(stream?.getVideoTracks().length));
+    const stream = peerId === state.peer?.id ? state.videoStream : state.remoteStreams.get(peerId);
+    tile.classList.toggle('has-video', participant.cameraOn && Boolean(stream?.getVideoTracks().some((track) => track.readyState === 'live')));
   }
 
   function personRow(participant, adminView = false) {
@@ -986,6 +990,7 @@
     elements.connectionNote.innerHTML = '<span aria-hidden="true">●</span> 点对点加密';
     elements.setupView.hidden = true;
     elements.roomView.hidden = false;
+    if (state.cameraOn) elements.roomVideo.play().catch(() => setRoomMessage('本机画面无法自动播放，请点击画面重试。', true));
     elements.openAdmin.textContent = state.isAdmin ? '房间管理' : '管理员登录';
     state.participants.set(state.peer.id, localParticipant());
     renderParticipants();
@@ -1066,6 +1071,7 @@
   }
 
   function finishMeeting(message, isError = false) {
+    stopSelfMonitor();
     cleanupPeerOnly();
     state.participants.clear();
     state.isHost = false;
@@ -1169,6 +1175,55 @@
     }
   }
 
+  const monitorButton = document.createElement('button');
+  monitorButton.type = 'button';
+  monitorButton.className = 'secondary-button';
+  monitorButton.textContent = '试听自己的声音';
+  monitorButton.setAttribute('aria-pressed', 'false');
+  monitorButton.title = '建议戴耳机，避免声音反馈';
+  elements.roomToolbar.insertBefore(monitorButton, elements.leaveRoom);
+
+  function stopSelfMonitor() {
+    if (state.selfMonitor) {
+      state.selfMonitor.pause();
+      state.selfMonitor.srcObject = null;
+      state.selfMonitor = null;
+    }
+    monitorButton.textContent = '试听自己的声音';
+    monitorButton.setAttribute('aria-pressed', 'false');
+  }
+
+  async function toggleSelfMonitor() {
+    if (state.selfMonitor) {
+      stopSelfMonitor();
+      setRoomMessage('已停止试听自己的声音。');
+      return;
+    }
+    if (!state.microphoneOn || !state.audioStream) {
+      setRoomMessage('请先开启麦克风，再试听自己的声音。', true);
+      return;
+    }
+    const audio = new Audio();
+    audio.autoplay = false;
+    audio.srcObject = state.audioStream;
+    state.selfMonitor = audio;
+    monitorButton.disabled = true;
+    try {
+      await audio.play();
+      if (state.selfMonitor !== audio) return;
+      monitorButton.textContent = '停止试听';
+      monitorButton.setAttribute('aria-pressed', 'true');
+      setRoomMessage('正在试听自己的声音。建议使用耳机，避免回声或啸叫。');
+    } catch (_) {
+      if (state.selfMonitor === audio) stopSelfMonitor();
+      setRoomMessage('无法播放本机声音，请检查浏览器的声音播放设置。', true);
+    } finally {
+      monitorButton.disabled = false;
+    }
+  }
+
+  monitorButton.addEventListener('click', toggleSelfMonitor);
+
   function playRemoteMedia() {
     elements.participantGrid.querySelectorAll('video').forEach((video) => video.play().catch(() => {}));
   }
@@ -1233,6 +1288,7 @@
     if (state.isHost && state.joined) broadcast({ type: 'room-closed' });
     stopHostHeartbeat(state.isHost && state.joined);
     state.intentionalExit = true;
+    stopSelfMonitor();
     cleanupPeerOnly();
     stopStream(state.audioStream);
     stopStream(state.videoStream);
