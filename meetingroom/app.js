@@ -864,7 +864,11 @@
     if (!state.peer || peerId === state.peer.id || !state.participants.has(peerId)) return;
     const previous = state.mediaCalls.get(peerId);
     if (previous) previous.close();
-    const call = state.peer.call(peerId, localMediaStream(), { metadata: { roomCode: state.roomCode, name: state.displayName } });
+    // Negotiate receiving both media kinds even when the caller joins muted.
+    const call = state.peer.call(peerId, localMediaStream(), {
+      metadata: { roomCode: state.roomCode, name: state.displayName },
+      constraints: { offerToReceiveAudio: true, offerToReceiveVideo: true },
+    });
     if (call) attachMediaCall(call);
   }
 
