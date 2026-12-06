@@ -599,7 +599,9 @@
         state.pendingJoin.reject(error);
         state.pendingJoin = null;
       } else if (state.joined) {
-        setRoomMessage(peerErrorMessage(error), true);
+        setRoomMessage(error?.type === 'peer-unavailable'
+          ? '一位参会者暂时无法连接，请检查网络或重新加入会议。'
+          : peerErrorMessage(error), true);
       }
     });
     peer.on('disconnected', () => {
@@ -846,7 +848,7 @@
       const video = tile?.querySelector('video');
       if (video) {
         video.srcObject = stream;
-        video.play().catch(() => setRoomMessage('点击页面任意位置即可播放参会者声音。'));
+        video.play().catch(() => setRoomMessage('点击参会者画面即可尝试播放声音。'));
       }
       updateParticipantTile(call.peer);
     });
@@ -861,7 +863,7 @@
         if (video) video.srcObject = null;
       }
     });
-    call.on('error', () => setRoomMessage('一位参会者的音视频连接中断，正在等待重连。', true));
+    call.on('error', () => setRoomMessage('一位参会者的音视频连接中断，请尝试重新加入会议。', true));
   }
 
   function callParticipant(peerId) {
