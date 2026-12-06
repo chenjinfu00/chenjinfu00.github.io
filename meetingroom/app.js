@@ -30,6 +30,7 @@
     joined: false,
     intentionalExit: false,
     hostConnection: null,
+    hostRecoveryToken: null,
     dataConnections: new Map(),
     mediaCalls: new Map(),
     remoteStreams: new Map(),
@@ -658,7 +659,7 @@
       if (!admitted) {
         if (message.type !== 'join' || message.roomCode !== state.roomCode) return rejectConnection(connection, 'invalid', '加入请求无效。');
         if (state.kickedPeers.has(connection.peer)) return rejectConnection(connection, 'kicked', '你已被管理员移出本次会议。');
-        if (state.participants.size >= ROOM_LIMIT) return rejectConnection(connection, 'full', '房间已满。');
+        if (state.participants.size >= ROOM_LIMIT && !state.participants.has(connection.peer)) return rejectConnection(connection, 'full', '房间已满。');
         if (String(message.password || '') !== state.roomPassword) return rejectConnection(connection, 'password', '房间密码不正确。');
         admitted = true;
         const participant = {
@@ -669,7 +670,9 @@
           isAdmin: false,
           isHost: false,
         };
+        const previousConnection = state.dataConnections.get(connection.peer);
         state.dataConnections.set(connection.peer, connection);
+        if (previousConnection && previousConnection !== connection) previousConnection.close();
         state.participants.set(connection.peer, participant);
         broadcast({ type: 'participant-joined', participant }, connection.peer);
         safeSend(connection, {
@@ -685,10 +688,10 @@
       handleHostCommand(connection.peer, message);
     });
     connection.on('close', () => {
-      if (admitted) removeParticipant(connection.peer, true);
+      if (admitted && state.dataConnections.get(connection.peer) === connection) removeParticipant(connection.peer, true);
     });
     connection.on('error', () => {
-      if (admitted) removeParticipant(connection.peer, true);
+      if (admitted && state.dataConnections.get(connection.peer) === connection) removeParticipant(connection.peer, true);
     });
   }
 
@@ -732,6 +735,7 @@
   function connectToHost() {
     return new Promise((resolve, reject) => {
       const connection = state.peer.connect(roomHostId(state.roomCode), { reliable: true, serialization: 'json' });
+      if (!connection) return reject(new Error('HostUnavailable'));
       state.hostConnection = connection;
       const timer = window.setTimeout(() => {
         if (state.pendingJoin) {
@@ -760,14 +764,53 @@
         }
       });
       connection.on('close', () => {
+        if (state.hostConnection !== connection) return;
         if (state.pendingJoin) {
           state.pendingJoin.reject(new Error('HostUnavailable'));
           state.pendingJoin = null;
         } else if (state.joined && !state.intentionalExit) {
-          finishMeeting('房主已离开或连接已中断，会议已经结束。', true);
+          void recoverHostConnection();
         }
       });
     });
+  }
+
+  async function recoverHostConnection() {
+    if (state.hostRecoveryToken || !state.joined || state.intentionalExit || state.isHost) return;
+    const recoveryToken = {};
+    state.hostRecoveryToken = recoveryToken;
+    const peer = state.peer;
+    const delays = [1000, 2000, 4000, 8000];
+    elements.roomState.innerHTML = '<span aria-hidden="true">●</span> 正在重连';
+    setRoomMessage('与房主的连接中断，正在尝试重新连接。', true);
+    try {
+      for (const delay of delays) {
+        await new Promise((resolve) => window.setTimeout(resolve, delay));
+        if (!state.joined || state.intentionalExit || state.peer !== peer) return;
+        try {
+          if (peer.disconnected) {
+            try { peer.reconnect(); } catch (_) {}
+            continue;
+          }
+          const message = await connectToHost();
+          if (!state.joined || state.intentionalExit || state.peer !== peer) return;
+          renderParticipants();
+          message.participants.filter((participant) => participant.id !== peer.id).forEach((participant) => callParticipant(participant.id));
+          elements.roomState.innerHTML = '<span aria-hidden="true">●</span> 已连接';
+          setRoomMessage('已重新连接会议。');
+          return;
+        } catch (error) {
+          state.hostConnection?.close();
+          if (error?.reason === 'password' || error?.reason === 'kicked' || error?.reason === 'full') {
+            finishMeeting(error.userMessage || '无法重新加入会议。', true);
+            return;
+          }
+        }
+      }
+      if (state.joined && !state.intentionalExit && state.peer === peer) finishMeeting('无法重新连接房主，请检查网络后重新加入。', true);
+    } finally {
+      if (state.hostRecoveryToken === recoveryToken) state.hostRecoveryToken = null;
+    }
   }
 
   function handleHostMessage(message) {
@@ -783,6 +826,7 @@
     if (message.type === 'rejected') {
       const error = new Error(message.message || '无法加入会议。');
       error.userMessage = message.message;
+      error.reason = message.reason;
       state.pendingJoin?.reject(error);
       state.pendingJoin = null;
       return;
@@ -1058,6 +1102,10 @@
   function cleanupPeerOnly() {
     stopHostHeartbeat(state.isHost && state.joined);
     state.intentionalExit = true;
+    state.hostRecoveryToken = null;
+    const pendingJoin = state.pendingJoin;
+    state.pendingJoin = null;
+    pendingJoin?.reject(new Error('MeetingClosed'));
     state.hostConnection?.close();
     state.hostConnection = null;
     state.dataConnections.forEach((connection) => connection.close());
