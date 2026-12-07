@@ -11,6 +11,8 @@
     mode: 'join',
     audioStream: null,
     videoStream: null,
+    screenStream: null,
+    screenRequest: null,
     audioContext: null,
     analyser: null,
     meterFrame: null,
@@ -296,7 +298,7 @@
   function localMediaStream() {
     const stream = new MediaStream();
     state.audioStream?.getAudioTracks().filter((track) => track.readyState === 'live').forEach((track) => stream.addTrack(track));
-    state.videoStream?.getVideoTracks().filter((track) => track.readyState === 'live').forEach((track) => stream.addTrack(track));
+    (state.screenStream || state.videoStream)?.getVideoTracks().filter((track) => track.readyState === 'live').forEach((track) => stream.addTrack(track));
     return stream;
   }
 
@@ -306,6 +308,7 @@
       name: state.displayName,
       microphoneOn: state.microphoneOn,
       cameraOn: state.cameraOn,
+      screenSharing: Boolean(state.screenStream),
       isAdmin: state.isAdmin,
       isHost: state.isHost,
     };
@@ -329,7 +332,7 @@
     syncButton(elements.roomMic, state.microphoneOn, '关闭麦克风', '开启麦克风');
     syncButton(elements.roomCamera, state.cameraOn, '关闭摄像头', '开启摄像头');
     elements.previewFrame.classList.toggle('has-video', state.cameraOn);
-    elements.selfTile.classList.toggle('has-video', state.cameraOn);
+    elements.selfTile.classList.toggle('has-video', state.cameraOn || Boolean(state.screenStream));
     elements.selfMediaStatus.textContent = state.microphoneOn ? '麦克风开启' : '麦克风关闭';
     elements.testStatus.textContent = state.microphoneOn
       ? (state.testing ? '请正常说一句话，我们正在检测音量。' : '麦克风已开启，可以开始测试。')
@@ -399,7 +402,7 @@
     });
     state.cameraOn = true;
     elements.cameraPreview.srcObject = state.videoStream;
-    elements.roomVideo.srcObject = state.videoStream;
+    elements.roomVideo.srcObject = state.screenStream || state.videoStream;
     await listDevices();
     syncMediaUI();
     setStatus('摄像头已开启。', false);
@@ -410,7 +413,7 @@
     state.videoStream = null;
     state.cameraOn = false;
     elements.cameraPreview.srcObject = null;
-    elements.roomVideo.srcObject = null;
+    elements.roomVideo.srcObject = state.screenStream;
     syncMediaUI();
     setStatus('摄像头已关闭。', false);
   }
@@ -667,6 +670,7 @@
           name: String(message.name || '访客').trim().slice(0, 40) || '访客',
           microphoneOn: Boolean(message.microphoneOn),
           cameraOn: Boolean(message.cameraOn),
+          screenSharing: Boolean(message.screenSharing),
           isAdmin: false,
           isHost: false,
         };
@@ -702,6 +706,7 @@
     if (message.type === 'media-state') {
       sender.microphoneOn = Boolean(message.microphoneOn);
       sender.cameraOn = Boolean(message.cameraOn);
+      sender.screenSharing = Boolean(message.screenSharing);
       state.participants.set(senderId, sender);
       broadcast({ type: 'participant-updated', participant: sender }, senderId);
       renderParticipants();
@@ -755,6 +760,7 @@
         password: state.roomPassword,
         microphoneOn: state.microphoneOn,
         cameraOn: state.cameraOn,
+        screenSharing: Boolean(state.screenStream),
       }));
       connection.on('data', handleHostMessage);
       connection.on('error', (error) => {
@@ -928,7 +934,7 @@
   }
 
   function publishMediaState() {
-    const message = { type: 'media-state', microphoneOn: state.microphoneOn, cameraOn: state.cameraOn };
+    const message = { type: 'media-state', microphoneOn: state.microphoneOn, cameraOn: state.cameraOn, screenSharing: Boolean(state.screenStream) };
     if (state.isHost) {
       state.participants.set(state.peer.id, localParticipant());
       broadcast({ type: 'participant-updated', participant: localParticipant() });
@@ -958,9 +964,10 @@
     if (!tile) return;
     tile.querySelector('.room-avatar').textContent = initials(participant.name);
     tile.querySelector('.self-name').textContent = `${participant.name}${peerId === state.peer?.id ? '（你）' : ''}`;
-    tile.querySelector('.media-badge').textContent = participant.microphoneOn ? '麦克风开启' : '麦克风关闭';
-    const stream = peerId === state.peer?.id ? state.videoStream : state.remoteStreams.get(peerId);
-    tile.classList.toggle('has-video', participant.cameraOn && Boolean(stream?.getVideoTracks().some((track) => track.readyState === 'live')));
+    tile.querySelector('.media-badge').textContent = `${participant.screenSharing ? '正在共享屏幕 · ' : ''}${participant.microphoneOn ? '麦克风开启' : '麦克风关闭'}`;
+    const stream = peerId === state.peer?.id ? (state.screenStream || state.videoStream) : state.remoteStreams.get(peerId);
+    tile.querySelector('video').style.objectFit = participant.screenSharing ? 'contain' : '';
+    tile.classList.toggle('has-video', (participant.cameraOn || participant.screenSharing) && Boolean(stream?.getVideoTracks().some((track) => track.readyState === 'live')));
   }
 
   function personRow(participant, adminView = false) {
@@ -1100,6 +1107,7 @@
   }
 
   function cleanupPeerOnly() {
+    stopScreenShare(false);
     stopHostHeartbeat(state.isHost && state.joined);
     state.intentionalExit = true;
     state.hostRecoveryToken = null;
@@ -1224,6 +1232,63 @@
       window.prompt('复制管理员密钥：', state.adminKey);
     }
   }
+
+  const screenButton = document.createElement('button');
+  screenButton.type = 'button';
+  screenButton.className = 'secondary-button';
+  screenButton.textContent = '共享屏幕';
+  screenButton.setAttribute('aria-pressed', 'false');
+  elements.roomToolbar.insertBefore(screenButton, elements.leaveRoom);
+
+  function stopScreenShare(updateMeeting = true) {
+    state.screenRequest = null;
+    const stream = state.screenStream;
+    if (!stream) return;
+    state.screenStream = null;
+    stopStream(stream);
+    elements.roomVideo.srcObject = state.videoStream;
+    screenButton.textContent = '共享屏幕';
+    screenButton.setAttribute('aria-pressed', 'false');
+    syncMediaUI();
+    if (updateMeeting && state.joined) {
+      void afterMediaChange();
+      setRoomMessage('已停止共享屏幕。');
+    }
+  }
+
+  async function toggleScreenShare() {
+    if (state.screenStream) return stopScreenShare();
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      setRoomMessage('当前浏览器不支持屏幕共享，请尝试桌面版 Safari、Chrome 或 Edge。', true);
+      return;
+    }
+    const request = {};
+    state.screenRequest = request;
+    screenButton.disabled = true;
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      if (state.screenRequest !== request || !state.joined) { stopStream(stream); return; }
+      const track = stream.getVideoTracks()[0];
+      if (!track || track.readyState !== 'live') { stopStream(stream); throw new Error('NoScreenTrack'); }
+      state.screenStream = stream;
+      track.addEventListener('ended', () => { if (state.screenStream === stream) stopScreenShare(); }, { once: true });
+      elements.roomVideo.srcObject = stream;
+      elements.roomVideo.play().catch(() => {});
+      screenButton.textContent = '停止共享';
+      screenButton.setAttribute('aria-pressed', 'true');
+      syncMediaUI();
+      await afterMediaChange();
+      setRoomMessage('正在共享屏幕；其他参会者会在你的视频位置看到共享画面。');
+    } catch (error) {
+      if (state.screenRequest === request && state.joined && error.name !== 'NotAllowedError') {
+        setRoomMessage('无法共享屏幕，请检查浏览器及系统的屏幕录制权限。', true);
+      }
+    } finally {
+      if (state.screenRequest === request) state.screenRequest = null;
+      screenButton.disabled = false;
+    }
+  }
+  screenButton.addEventListener('click', toggleScreenShare);
 
   const monitorButton = document.createElement('button');
   monitorButton.type = 'button';
